@@ -24,7 +24,16 @@
 #error Define ZB_ED_ROLE in idf.py menuconfig to compile light (End Device) source code.
 #endif
 
-static const char *TAG = "ESP_ZB_ON_OFF_LIGHT";
+static const char *TAG = "ESP_TFM_ZB_DEVICE";
+
+/* ============================================================================
+ * CONFIGURATION
+ * ============================================================================ */
+#define MANUFACTURER_NAME       "\x09""UOC"
+#define MODEL_IDENTIFIER        "\x10""SHM_ESP32C6_v0.01"
+#define SHM_ENDPOINT            26 /* Endpoint for Structure Health Monitoring 
+                                        (arbitrary) */
+
 /********************* Define functions **************************/
 static esp_err_t deferred_driver_init(void)
 {
@@ -93,13 +102,16 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
                         message->info.status);
     ESP_LOGI(TAG, "Received message: endpoint(%d), cluster(0x%x), attribute(0x%x), data size(%d)", message->info.dst_endpoint, message->info.cluster,
              message->attribute.id, message->attribute.data.size);
-    if (message->info.dst_endpoint == HA_ESP_LIGHT_ENDPOINT) {
+    if (message->info.dst_endpoint == SHM_ENDPOINT) {
         if (message->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_ON_OFF) {
             if (message->attribute.id == ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID && message->attribute.data.type == ESP_ZB_ZCL_ATTR_TYPE_BOOL) {
                 light_state = message->attribute.data.value ? *(bool *)message->attribute.data.value : light_state;
                 ESP_LOGI(TAG, "Light sets to %s", light_state ? "On" : "Off");
                 light_driver_set_power(light_state);
             }
+        }
+        else {
+            ESP_LOGW(TAG, "Unsupported cluster(0x%x)", message->info.cluster);
         }
     }
     return ret;
@@ -121,21 +133,63 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
 
 static void esp_zb_task(void *pvParameters)
 {
-    /* initialize Zigbee stack */
+    /* Initialize Zigbee stack */
     esp_zb_cfg_t zb_nwk_cfg = ESP_ZB_ZED_CONFIG();
     esp_zb_init(&zb_nwk_cfg);
-    esp_zb_on_off_light_cfg_t light_cfg = ESP_ZB_DEFAULT_ON_OFF_LIGHT_CONFIG(); // It exposes a cluster to control a led
-                                                                                // via ONOFF cluster
-    esp_zb_ep_list_t *esp_zb_on_off_light_ep = esp_zb_on_off_light_ep_create(HA_ESP_LIGHT_ENDPOINT, &light_cfg);
-    zcl_basic_manufacturer_info_t info = {
-        .manufacturer_name = ESP_MANUFACTURER_NAME,
-        .model_identifier = ESP_MODEL_IDENTIFIER,
-    };
 
-    esp_zcl_utility_add_ep_basic_manufacturer_info(esp_zb_on_off_light_ep, HA_ESP_LIGHT_ENDPOINT, &info);
-    esp_zb_device_register(esp_zb_on_off_light_ep);
+    esp_zb_cluster_list_t *cl = esp_zb_zcl_cluster_list_create();
+
+    /* Analog Input (0x000C) - Deformation */
+    esp_zb_analog_input_cluster_cfg_t analogi_cfg = {
+        .out_of_service = false,
+        .present_value  = 0.0f,
+        .status_flags   = 0,
+    };
+    esp_zb_attribute_list_t *analogi = esp_zb_analog_input_cluster_create(&analogi_cfg);
+        char desc[] = "\x09""Strain uE";
+    esp_zb_analog_input_cluster_add_attr(analogi,
+        ESP_ZB_ZCL_ATTR_ANALOG_INPUT_DESCRIPTION_ID, desc);
+    uint16_t units = 95; /* BACnet: other */
+    esp_zb_analog_input_cluster_add_attr(analogi,
+        ESP_ZB_ZCL_ATTR_ANALOG_INPUT_ENGINEERING_UNITS_ID, &units);
+    esp_zb_cluster_list_add_analog_input_cluster(cl, analogi, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+
+    /* Temperature Measurement (0x0402) */
+    esp_zb_temperature_meas_cluster_cfg_t temp_cfg = {
+        .measured_value = 2200,
+        .min_value      = -4000,
+        .max_value      = 12500,
+    };
+    esp_zb_cluster_list_add_temperature_meas_cluster(cl,
+        esp_zb_temperature_meas_cluster_create(&temp_cfg),
+        ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+
+    /* On/Off Light (0x0006) */
+    esp_zb_on_off_light_cfg_t light_cfg = ESP_ZB_DEFAULT_ON_OFF_LIGHT_CONFIG();
+    esp_zb_cluster_list_add_on_off_cluster(cl,
+        esp_zb_on_off_cluster_create(&light_cfg.on_off_cfg),
+        ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+
+    /* --- Endpoint creation --- */
+    esp_zb_ep_list_t *ep_list = esp_zb_ep_list_create();
+    esp_zb_endpoint_config_t ep_cfg = {
+        .endpoint         = SHM_ENDPOINT,
+        .app_profile_id   = ESP_ZB_AF_HA_PROFILE_ID,
+        .app_device_id    = ESP_ZB_HA_CUSTOM_ATTR_DEVICE_ID,
+        .app_device_version = 0,
+    };
+    esp_zb_ep_list_add_ep(ep_list, cl, ep_cfg);
+    esp_zb_device_register(ep_list);
+    
+    ESP_LOGI(TAG, "EP %d registered: AnalogInput + Temperature + OnOffLight", SHM_ENDPOINT);
+
+    /* Registers the core action handler */
     esp_zb_core_action_handler_register(zb_action_handler);
+
+    /* Sets the primary network channel */
     esp_zb_set_primary_network_channel_set(ESP_ZB_PRIMARY_CHANNEL_MASK);
+
+    /* Starts the Zigbee stack */
     ESP_ERROR_CHECK(esp_zb_start(false));
     esp_zb_stack_main_loop();
 }
@@ -148,5 +202,13 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_zb_platform_config(&config));
+
+    ESP_LOGI(TAG, "================================");
+    ESP_LOGI(TAG, " Structure Health Monitoring");
+    ESP_LOGI(TAG, " -> Strain Gauge Sensor");
+    ESP_LOGI(TAG, " Zigbee 3.0 / ESP32-C6");
+    ESP_LOGI(TAG, " ESP-IDF v6.0");
+    ESP_LOGI(TAG, "================================");
+
     xTaskCreate(esp_zb_task, "Zigbee_main", 4096, NULL, 5, NULL);
 }
