@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier:  LicenseRef-Included
  *
- * Zigbee HA_on_off_light Example
+ * Zigbee Composite device
  *
  * This example code is in the Public Domain (or CC0 licensed, at your option.)
  *
@@ -124,14 +124,15 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
     case ESP_ZB_CORE_SET_ATTR_VALUE_CB_ID: // Set attribute value, refer to esp_zb_zcl_set_attr_value_message_t
         ret = zb_attribute_handler((esp_zb_zcl_set_attr_value_message_t *)message);
         break;
-    case ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID: // Read attribute response, refer to esp_zb_zcl_read_attr_resp_message_t
+    case ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID: // Read attribute response (fired when THIS device initiates a read as client)
+    {
         esp_zb_zcl_cmd_read_attr_resp_message_t *read_attr_resp = (esp_zb_zcl_cmd_read_attr_resp_message_t *)message;
-
-        ESP_LOGI(TAG, "Received read attribute response: endpoint(%d), cluster(0x%x), status(%d)",
-                                                                read_attr_resp->info.dst_endpoint,
-                                                                read_attr_resp->info.cluster,
-                                                                read_attr_resp->info.status);
-    break;
+        ESP_LOGI(TAG, "Read attribute response: endpoint(%d), cluster(0x%x), status(%d)",
+                 read_attr_resp->info.dst_endpoint,
+                 read_attr_resp->info.cluster,
+                 read_attr_resp->info.status);
+        break;
+    }
     default:
         ESP_LOGW(TAG, "Receive Zigbee action(0x%x) callback", callback_id);
         break;
