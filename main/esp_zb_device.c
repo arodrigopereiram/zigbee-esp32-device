@@ -35,8 +35,30 @@ static const char *TAG = "ESP_TFM_ZB_DEVICE";
 #define SHM_ENDPOINT            26 /* Endpoint for Structure Health Monitoring 
                                         (arbitrary) */
 
+#define STRAIN_REPORT_INTERVAL_S 60  /* report strain every N seconds */
+#define STRAIN_READ_ADVANCE_MS   500 /* read strain sensor this many ms before report */
 #define TEMP_REPORT_INTERVAL_S  60  /* report temperature every N seconds */
 #define TEMP_READ_ADVANCE_MS    500  /* read sensor this many ms before report */
+
+static float get_deformation_value(void)
+{
+    /* TODO: replace with real strain gauge read */
+    static float simulated = 100.0f;
+    simulated += 12.5f;
+    return simulated;
+}
+
+static void deformation_update_cb(uint8_t param)
+{
+    float deformation = get_deformation_value();
+    esp_zb_zcl_set_attribute_val(SHM_ENDPOINT,
+        ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+        ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
+        &deformation, false);
+    ESP_LOGI(TAG, "Deformation updated: %.2f uE", deformation);
+    esp_zb_scheduler_alarm(deformation_update_cb, 0, STRAIN_REPORT_INTERVAL_S * 1000);
+}
 
 static int16_t get_temperature_value(void)
 {
@@ -236,7 +258,8 @@ static void esp_zb_task(void *pvParameters)
     };
     esp_zb_zcl_update_reporting_info(&temp_report);
 
-    /* Read sensor just before the first report fires */
+    /* Read sensors just before the first report fires */
+    esp_zb_scheduler_alarm(deformation_update_cb, 0, STRAIN_REPORT_INTERVAL_S * 1000 - STRAIN_READ_ADVANCE_MS);
     esp_zb_scheduler_alarm(temp_update_cb, 0, TEMP_REPORT_INTERVAL_S * 1000 - TEMP_READ_ADVANCE_MS);
 
     /* Starts the Zigbee stack */
