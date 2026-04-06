@@ -17,6 +17,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "ha/esp_zigbee_ha_standard.h"
+#include "esp_zigbee_attribute.h"
 #include "zcl_utility.h"
 #include "esp_zb_device.h"
 
@@ -33,6 +34,29 @@ static const char *TAG = "ESP_TFM_ZB_DEVICE";
 #define MODEL_IDENTIFIER        "\x10""SHM_ESP32C6_v0.01"
 #define SHM_ENDPOINT            26 /* Endpoint for Structure Health Monitoring 
                                         (arbitrary) */
+
+#define TEMP_REPORT_INTERVAL_S  60  /* report temperature every N seconds */
+#define TEMP_READ_ADVANCE_MS    500  /* read sensor this many ms before report */
+
+static int16_t get_temperature_value(void)
+{
+    /* TODO: replace with real sensor read */
+    static int16_t simulated = 2200;
+    simulated += 10;
+    return simulated;
+}
+
+static void temp_update_cb(uint8_t param)
+{
+    int16_t temp = get_temperature_value();
+    esp_zb_zcl_set_attribute_val(SHM_ENDPOINT,
+        ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
+        &temp, false);
+    ESP_LOGI(TAG, "Temperature updated: %d (%.2f degC)", temp, temp / 100.0f);
+    esp_zb_scheduler_alarm(temp_update_cb, 0, TEMP_REPORT_INTERVAL_S * 1000);
+}
 
 /********************* Define functions **************************/
 static esp_err_t deferred_driver_init(void)
@@ -145,6 +169,7 @@ static void esp_zb_task(void *pvParameters)
     /* Initialize Zigbee stack */
     esp_zb_cfg_t zb_nwk_cfg = ESP_ZB_ZED_CONFIG();
     esp_zb_init(&zb_nwk_cfg);
+    esp_zb_sleep_enable(true);
 
     esp_zb_cluster_list_t *cl = esp_zb_zcl_cluster_list_create();
 
@@ -197,6 +222,22 @@ static void esp_zb_task(void *pvParameters)
 
     /* Sets the primary network channel */
     esp_zb_set_primary_network_channel_set(ESP_ZB_PRIMARY_CHANNEL_MASK);
+
+    /* Configure ZCL reporting for temperature every TEMP_REPORT_INTERVAL_S seconds */
+    esp_zb_zcl_reporting_info_t temp_report = {
+        .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI,
+        .ep           = SHM_ENDPOINT,
+        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        .attr_id      = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
+        .u.send_info.min_interval = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.max_interval = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.delta.s16    = 0,
+    };
+    esp_zb_zcl_update_reporting_info(&temp_report);
+
+    /* Read sensor just before the first report fires */
+    esp_zb_scheduler_alarm(temp_update_cb, 0, TEMP_REPORT_INTERVAL_S * 1000 - TEMP_READ_ADVANCE_MS);
 
     /* Starts the Zigbee stack */
     ESP_ERROR_CHECK(esp_zb_start(false));
