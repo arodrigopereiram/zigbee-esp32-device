@@ -1,0 +1,36 @@
+graph TD
+    COORD(["Coordinador Zigbee"])
+
+    R1(["Router 1"])
+    R2(["Router 2"])
+    R3(["Router 3"])
+
+    ED0["ED-0 · Nodo SHM"]
+    ED1["ED-1 · Nodo SHM"]
+    ED2["ED-2 · Nodo SHM"]
+    ED3["ED-3 · Nodo SHM"]
+    ED4["ED-4 · Nodo SHM"]
+    ED5["ED-5 · Nodo SHM"]
+    ED6["ED-6 · Nodo SHM"]
+    ED7["ED-7 · Nodo SHM"]
+
+    %% Backbone en cascada
+    COORD --- R1
+    R1 --- R2
+    R2 --- R3
+
+    %% Rutas de malla redundantes
+    COORD -.-|"Ruta redundante de malla"| R2
+    R1 -.-|"Ruta redundante de malla"| R3
+
+    %% End Device directo al coordinador
+    COORD --- ED0
+
+    %% End Devices distribuidos en routers
+    R1 --- ED1
+    R1 --- ED2
+    R2 --- ED3
+    R2 --- ED4
+    R2 --- ED5
+    R3 --- ED6
+    R3 --- ED7

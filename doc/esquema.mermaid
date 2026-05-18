@@ -1,0 +1,47 @@
+flowchart TD
+    AM([app_main]) -->|Creación de tarea bucle principal| ZT([FreeRTOS Task: zigbee_task])
+
+    subgraph BOOT["Arranque de librerías y bucle principal"]
+        ZT --> DRIV[Inicialización de drivers - GPIO, ADC, I2C, etc.]
+        DRIV --> ZI["Inicialización de librerías Zigbee como End Device / Sleep mode"]
+        ZI --> REG[Se registra endpoint<br/>Endpoint 26 · HA Profile]
+        REG --> ZBL[Tarea PRINCIPAL de gestión de red]
+    end
+
+    subgraph EVENTS["Gestión de Eventos de red Zigbee"]
+        SH[Captura de eventos de red]
+        AH[Captura de eventos de aplicación Zigbee]
+    end
+
+    subgraph EP["Endpoint 26 — Clusters ZCL"]
+        AI[Analog Input 0x000C<br/>Strain Gauge µε]
+        TM[Temperature 0x0402<br/> x 0.01 °C]
+        OO[On/Off 0x0006<br/>Pruebas y depuración]
+    end
+
+    REG --> AI & TM & OO
+
+    ZBL --> SH
+    ZBL --> AH
+
+    subgraph PERIODIC["Actualizaciones Periódicas <br/> 60 s - (configurables)"]
+        DCB[deformation_update_cb<br/>get_deformation_value]
+        TCB[temp_update_cb<br/>get_temperature_value]
+    end
+
+    ZI -->|programar wake-up| DCB
+    ZI -->|programar wake-up| TCB
+
+    DCB -->|zcl_set_attribute_val| AI
+    TCB -->|zcl_set_attribute_val| TM
+    AH -->|OnOff write| OO
+
+    AI -->|ZCL Report| ZBL
+    TM -->|ZCL Report| ZBL
+    OO -->|ZCL Command| ZBL
+
+
+    ZN[Red Zigbee] -->|Radio Zigbee| EVENTS
+
+    AH -->|Configure reporting| TM & OO & AI
+

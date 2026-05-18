@@ -1,0 +1,29 @@
+sequenceDiagram
+    participant SENS as Sensor (Strain Gauge)
+    participant WATCH as Vigilancia umbral<br/>deformación
+    participant APP as Aplicación (ISR / callback)
+    participant ZCL as ZCL Stack · EP26
+    participant COORD as Coordinador Zigbee
+
+    Note over SENS,COORD: MCU en modo bajo consumo (sleep)
+
+    SENS ->> WATCH: señal analógica continua
+    Note over WATCH: umbral de deformación superado
+    WATCH ->> APP: Interrupción HW
+    Note over APP: MCU despierta
+
+    APP ->> SENS: get_deformation_value()
+    SENS -->> APP: valor en µε (> umbral)
+    APP ->> ZCL: set_attribute_val<br/>(cluster 0x000C · present_value)
+    ZCL -->> APP: OK
+    ZCL ->> COORD: ZCL Report Attribute<br/>(cluster 0x000C · present_value)
+    COORD -->> ZCL: Default Response (ACK)
+
+    APP ->> SENS: get_temperature_value()
+    SENS -->> APP: valor en × 0.01 °C
+    APP ->> ZCL: set_attribute_val<br/>(cluster 0x0402 · measured_value)
+    ZCL -->> APP: OK
+    ZCL ->> COORD: ZCL Report Attribute<br/>(cluster 0x0402 · measured_value)
+    COORD -->> ZCL: Default Response (ACK)
+
+    Note over SENS,COORD: MCU vuelve a modo bajo consumo (sleep)

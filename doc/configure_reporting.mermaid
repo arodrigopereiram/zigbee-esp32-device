@@ -1,0 +1,42 @@
+sequenceDiagram
+    participant APP as Aplicación (callbacks)
+    participant ZCL as ZCL Stack · EP26
+    participant SH as Signal Handler
+    participant COORD as Coordinador Zigbee
+
+    Note over ZCL: Inicialización — t = 0 s
+    %% ZCL ->> ZCL: update_reporting_info()<br/>(Temperature 0x0402, min=60s, max=60s, delta=0)
+    %% ZCL ->> ZCL: update_reporting_info()<br/>(Analog Input 0x000C, min=60s, max=60s)
+
+    Note over ZCL, COORD: Network negotiation
+    COORD ->> SH: Beacon / Association Response
+    SH ->> SH: ESP_ZB_BDB_SIGNAL_STEERING → JOIN OK
+    SH -->> ZCL: red disponible — reporting habilitado
+
+    COORD ->> ZCL: ZCL Configure Reporting Request<br/>(cluster 0x0402 · measured_value<br/>min=60s · max=60s · delta=0)
+    ZCL ->> ZCL: actualiza tabla de reporting local
+    ZCL -->> COORD: ZCL Configure Reporting Response<br/>(status: SUCCESS)
+
+    COORD ->> ZCL: ZCL Configure Reporting Request<br/>(cluster 0x000C · present_value<br/>min=60s · max=60s)
+    ZCL ->> ZCL: actualiza tabla de reporting local
+    ZCL -->> COORD: ZCL Configure Reporting Response<br/>(status: SUCCESS)
+
+    Note over APP,COORD: MCU entra en modo bajo consumo (sleep)
+
+    loop Cada 60 s — wake-up por temporizador
+        Note over APP: MCU despierta — alarma del scheduler
+
+        APP ->> APP: get_temperature_value()
+        APP ->> ZCL: set_attribute_val<br/>(cluster 0x0402 · measured_value)
+        ZCL -->> APP: OK
+        ZCL ->> COORD: ZCL Report Attribute<br/>(cluster 0x0402 · measured_value)
+        COORD -->> ZCL: Default Response (ACK)
+
+        APP ->> APP: get_deformation_value()
+        APP ->> ZCL: set_attribute_val<br/>(cluster 0x000C · present_value)
+        ZCL -->> APP: OK
+        ZCL ->> COORD: ZCL Report Attribute<br/>(cluster 0x000C · present_value)
+        COORD -->> ZCL: Default Response (ACK)
+
+        Note over APP: MCU vuelve a sleep
+    end

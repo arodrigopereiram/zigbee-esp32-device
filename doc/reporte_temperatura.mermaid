@@ -1,0 +1,29 @@
+sequenceDiagram
+    participant TASK as esp_zb_task
+    participant SCH as Zigbee Scheduler
+    participant CB as temp_update_cb
+    participant SENS as Sensor (Temperature)
+    participant ZCL as ZCL Stack · EP26
+    participant COORD as Coordinador Zigbee
+
+    Note over TASK: Arranque — t = 0 s
+    TASK ->> SCH: scheduler_alarm(59.5 s)
+
+    Note over SCH: Expiración — t = 59.5 s
+    SCH ->> CB: disparo de alarma
+
+    CB ->> SENS: get_temperature_value()
+    SENS -->> CB: valor en × 0.01 °C
+
+    CB ->> ZCL: set_attribute_val(Temperature Measurement 0x0402,<br/>measured_value = × 0.01 °C)
+    ZCL -->> CB: OK
+
+    CB ->> SCH: scheduler_alarm(60 s)
+    Note over CB: re-arma el ciclo
+
+    ZCL ->> COORD: ZCL Report Attribute<br/>(cluster 0x0402 · measured_value)
+    COORD -->> ZCL: Default Response (ACK)
+
+    Note over SCH: Expiración — t = 119.5 s
+    SCH ->> CB: disparo de alarma
+    Note over CB: ciclo se repite indefinidamente

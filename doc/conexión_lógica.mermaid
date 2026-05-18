@@ -1,0 +1,29 @@
+flowchart LR
+    subgraph ED["End Device · ESP32-C6"]
+        subgraph EP26["Endpoint 26 · HA Profile"]
+            AI_S["Analog Input<br/>0x000C · Server<br/>Strain Gauge µε"]
+            TM_S["Temperature Measurement<br/>0x0402 · Server<br/>°C"]
+            OO_S["On/Off<br/>0x0006 · Server"]
+        end
+    end
+
+    subgraph COORD["Coordinador Zigbee"]
+        subgraph EPC["Endpoint Cliente"]
+            AI_C["Analog Input<br/>0x000C · Client"]
+            TM_C["Temperature Measurement<br/>0x0402 · Client"]
+            OO_C["On/Off<br/>0x0006 · Client"]
+        end
+        APP["Aplicación / Gateway"]
+    end
+
+    AI_S  -->|"ZCL Report Attribute (60 s)"| AI_C
+    TM_S  -->|"ZCL Report Attribute (60 s)"| TM_C
+    OO_S  -->|"ZCL Report Attribute (60 s)"| OO_C
+    OO_C  -->|"ZCL On / ZCL Off Command"| OO_S
+    AI_C  -.->|"ZCL Read Attribute (opcional)"| AI_S
+    TM_C  -.->|"ZCL Read Attribute (opcional)"| TM_S
+    OO_C  -.->|"ZCL Read Attribute (opcional)"| OO_S
+
+    AI_C  --> APP
+    TM_C  --> APP
+    OO_C  --> APP
