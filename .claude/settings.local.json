@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cp \"C:\\\\Users\\\\rodrigo\\\\oneshot_read\\\\main\\\\ina219.c\" \"c:\\\\Users\\\\rodrigo\\\\Documents\\\\TFM\\\\zigbee-esp32-device\\\\main\\\\ina219.c\")",
+      "Bash(cp \"C:\\\\Users\\\\rodrigo\\\\oneshot_read\\\\main\\\\ina219.h\" \"c:\\\\Users\\\\rodrigo\\\\Documents\\\\TFM\\\\zigbee-esp32-device\\\\main\\\\ina219.h\")",
+      "Bash(cp \"C:\\\\Users\\\\rodrigo\\\\oneshot_read\\\\main\\\\tmp116.c\" \"c:\\\\Users\\\\rodrigo\\\\Documents\\\\TFM\\\\zigbee-esp32-device\\\\main\\\\tmp116.c\")",
+      "Bash(cp \"C:\\\\Users\\\\rodrigo\\\\oneshot_read\\\\main\\\\tmp116.h\" \"c:\\\\Users\\\\rodrigo\\\\Documents\\\\TFM\\\\zigbee-esp32-device\\\\main\\\\tmp116.h\")",
+      "Bash(cp \"C:\\\\Users\\\\rodrigo\\\\oneshot_read\\\\main\\\\mcp4724.c\" \"c:\\\\Users\\\\rodrigo\\\\Documents\\\\TFM\\\\zigbee-esp32-device\\\\main\\\\mcp4724.c\")",
+      "Bash(find /mnt/c/Users/rodrigo -name \"esp_sleep.h\" -maxdepth 8 2>/dev/null | head -5)",
+      "Read(//mnt/c/Users/**)",
+      "Bash(xargs grep -l \"sleep\")",
+      "Bash(xargs grep -l \"light_sleep\\\\|esp_sleep\")",
+      "Bash(\"C:\\\\Espressif\\\\tools\\\\riscv32-esp-elf\\\\esp-15.2.0_20251204\\\\riscv32-esp-elf\\\\bin\\\\riscv32-esp-elf-nm.exe\" --defined-only -W \"c:\\\\Users\\\\rodrigo\\\\Documents\\\\TFM\\\\zigbee-esp32-device\\\\managed_components\\\\espressif__esp-zboss-lib\\\\lib\\\\esp32c6\\\\libzboss_stack.ed.a\")",
+      "Bash(grep -v \"^$\\\\|\\\\.c\\\\.obj:\")",
+      "Bash(grep -A 20 \"esp_pm_light_sleep_register_cbs\\\\|esp_pm_sleep_cbs\" \"c:/esp/v6.0/esp-idf/components/esp_pm/include/esp_pm.h\" 2>/dev/null | head -40)",
+      "Read(//c/esp/v6.0/esp-idf/components/esp_pm/include/**)"
+    ]
+  }
+}

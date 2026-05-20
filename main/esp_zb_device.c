@@ -11,8 +11,10 @@
  * software is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
  * CONDITIONS OF ANY KIND, either express or implied.
  */
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -20,6 +22,15 @@
 #include "esp_zigbee_attribute.h"
 #include "zcl_utility.h"
 #include "esp_zb_device.h"
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "driver/i2c_master.h"
+#include "driver/gpio.h"
+#include "ina219.h"
+#include "tmp116.h"
+#include "mcp4724.h"
+#include "esp_pm.h"
 
 #if !defined ZB_ED_ROLE
 #error Define ZB_ED_ROLE in idf.py menuconfig to compile light (End Device) source code.
@@ -32,20 +43,205 @@ static const char *TAG = "ESP_TFM_ZB_DEVICE";
  * ============================================================================ */
 #define MANUFACTURER_NAME       "\x09""UOC"
 #define MODEL_IDENTIFIER        "\x10""SHM_ESP32C6_v0.01"
-#define SHM_ENDPOINT            26 /* Endpoint for Structure Health Monitoring 
-                                        (arbitrary) */
+#define SHM_ENDPOINT            26
 
-#define STRAIN_REPORT_INTERVAL_S 60  /* report strain every N seconds */
-#define STRAIN_READ_ADVANCE_MS   500 /* read strain sensor this many ms before report */
-#define TEMP_REPORT_INTERVAL_S  60  /* report temperature every N seconds */
-#define TEMP_READ_ADVANCE_MS    500  /* read sensor this many ms before report */
+#define STRAIN_REPORT_INTERVAL_S 60
+#define STRAIN_READ_ADVANCE_MS   500
+#define TEMP_REPORT_INTERVAL_S   60
+#define TEMP_READ_ADVANCE_MS     500
 
+/* I2C */
+#define I2C_MASTER_SCL_IO       5
+#define I2C_MASTER_SDA_IO       4
+#define I2C_MASTER_FREQ_HZ      100000
+
+/* ADC – strain gauge bridge output on ADC1 CH0 (GPIO0 on ESP32-C6) */
+#define STRAIN_ADC_CHANNEL      ADC_CHANNEL_0
+#define STRAIN_ADC_ATTEN        ADC_ATTEN_DB_12
+
+/* Strain conversion (quarter-bridge):
+ * µε = (V_out_mV / V_ex_mV) * (4 / GF) * 1e6
+ * Adjust STRAIN_GF and STRAIN_V_EX_MV to match the hardware. */
+#define STRAIN_V_EX_MV          1800.0f   /* MCP4724 excitation voltage */
+#define STRAIN_GF               2.0f      /* Gauge factor (metal foil, typical) */
+#define STRAIN_SCALE_FACTOR     (4.0f / STRAIN_GF * 1.0e6f)
+
+/* ============================================================================
+ * PERIPHERAL HANDLES
+ * ============================================================================ */
+static i2c_master_bus_handle_t   s_i2c_bus;
+static TMP116                    s_tmp116;
+static INA219                    s_ina219;
+static MCP4724                   s_mcp4724;
+static adc_oneshot_unit_handle_t s_adc1_handle;
+static adc_cali_handle_t         s_adc1_cali_handle;
+static bool                      s_adc1_calibrated;
+
+/* ============================================================================
+ * GPIO2 ISR — toggles between POSEDGE and NEGEDGE detection
+ * ============================================================================ */
+static volatile uint32_t  s_gpio2_count;
+static SemaphoreHandle_t  s_gpio2_sem;
+static gpio_int_type_t    s_gpio2_intr_type = GPIO_INTR_POSEDGE;
+
+static void IRAM_ATTR gpio2_isr_handler(void *arg)
+{
+    gpio_intr_disable(GPIO_NUM_2);
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(s_gpio2_sem, &woken);
+    portYIELD_FROM_ISR(woken);
+}
+static int16_t get_temperature_value(void);
+
+/* Scheduled into the Zigbee task context from gpio2_task via esp_zb_scheduler_alarm.
+ * Sends an immediate ZCL temperature report only if Configure Reporting is active. */
+static void gpio2_temp_report_cb(uint8_t param)
+{
+    ESP_LOGI(TAG, "gpio2_temp_report_cb called with param=%d", param);
+    esp_zb_zcl_attr_location_info_t search_temp = {
+        .endpoint_id           = SHM_ENDPOINT,
+        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        .attr_id      = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
+    };
+    esp_zb_zcl_reporting_info_t *info = esp_zb_zcl_find_reporting_info(search_temp);
+
+    if (!info) {
+        ESP_LOGI(TAG, "GPIO2: temperature reporting not configured, skipping");
+        return;//</////////// TODO: uncomment when esp_zb_zcl_find_reporting_info is implemented
+    }
+
+    int16_t temp = get_temperature_value();
+    esp_zb_zcl_set_attribute_val(SHM_ENDPOINT,
+        ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
+        &temp, false);
+
+    esp_zb_zcl_report_attr_cmd_t cmd = {
+        .zcl_basic_cmd  = { .src_endpoint = SHM_ENDPOINT },
+        .address_mode   = ESP_ZB_APS_ADDR_MODE_DST_ADDR_ENDP_NOT_PRESENT,
+        .clusterID      = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        // .cluster_role   = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, <------TODO
+        .attributeID    = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
+    };
+    esp_zb_zcl_report_attr_cmd_req(&cmd);
+
+    ESP_LOGI(TAG, "GPIO2 ISR -> temperature report: %d (%.2f degC)", temp, temp / 100.0f);
+}
+
+static void gpio2_task(void *arg)
+{
+    while (1) {
+        if (xSemaphoreTake(s_gpio2_sem, portMAX_DELAY) == pdTRUE) {
+            s_gpio2_count++;
+            ESP_LOGI(TAG, "GPIO2 %s edge #%lu",
+                     (s_gpio2_intr_type == GPIO_INTR_POSEDGE) ? "RISING" : "FALLING",
+                     (unsigned long)s_gpio2_count);
+
+            /* Schedule temperature report in Zigbee task context */
+            esp_zb_scheduler_alarm(gpio2_temp_report_cb, 0, 0);
+
+            s_gpio2_intr_type = (s_gpio2_intr_type == GPIO_INTR_POSEDGE)
+                                  ? GPIO_INTR_NEGEDGE : GPIO_INTR_POSEDGE;
+            gpio_set_intr_type(GPIO_NUM_2, s_gpio2_intr_type);
+            gpio_intr_enable(GPIO_NUM_2);
+        }
+    }
+}
+
+static void gpio2_init(void)
+{
+    s_gpio2_sem = xSemaphoreCreateBinary();
+    gpio_config_t io_conf = {
+        .pin_bit_mask  = (1ULL << GPIO_NUM_2),
+        .mode          = GPIO_MODE_INPUT,
+        .pull_up_en    = GPIO_PULLUP_DISABLE,
+        .pull_down_en  = GPIO_PULLDOWN_DISABLE,
+        .intr_type     = GPIO_INTR_POSEDGE,
+    };
+    gpio_config(&io_conf);
+
+    /* gpio_install_isr_service may already have been called by another component */
+    esp_err_t err = gpio_install_isr_service(0);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(err);
+    }
+    gpio_isr_handler_add(GPIO_NUM_2, gpio2_isr_handler, NULL);
+    xTaskCreate(gpio2_task, "gpio2_task", 2048, NULL, 10, NULL);
+    ESP_LOGI(TAG, "GPIO2 ISR ready (POSEDGE->NEGEDGE->...)");
+}
+
+/* ============================================================================
+ * ADC CALIBRATION
+ * ============================================================================ */
+static bool sensors_adc_calibration_init(adc_unit_t unit, adc_channel_t channel,
+                                          adc_atten_t atten, adc_cali_handle_t *out_handle)
+{
+    adc_cali_handle_t handle = NULL;
+    esp_err_t ret = ESP_FAIL;
+    bool calibrated = false;
+
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    adc_cali_curve_fitting_config_t cali_cfg = {
+        .unit_id  = unit,
+        .chan     = channel,
+        .atten    = atten,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ret = adc_cali_create_scheme_curve_fitting(&cali_cfg, &handle);
+    if (ret == ESP_OK) calibrated = true;
+#endif
+
+#if ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    if (!calibrated) {
+        adc_cali_line_fitting_config_t cali_cfg = {
+            .unit_id  = unit,
+            .atten    = atten,
+            .bitwidth = ADC_BITWIDTH_DEFAULT,
+        };
+        ret = adc_cali_create_scheme_line_fitting(&cali_cfg, &handle);
+        if (ret == ESP_OK) calibrated = true;
+    }
+#endif
+
+    *out_handle = handle;
+    if (!calibrated) ESP_LOGW(TAG, "ADC calibration not available — using linear approximation");
+    return calibrated;
+}
+
+/* ============================================================================
+ * SENSOR READS (called from Zigbee scheduler alarm callbacks)
+ * ============================================================================ */
 static float get_deformation_value(void)
 {
-    /* TODO: replace with real strain gauge read */
-    static float simulated = 100.0f;
-    simulated += 12.5f;
-    return simulated;
+    int adc_raw;
+    if (adc_oneshot_read(s_adc1_handle, STRAIN_ADC_CHANNEL, &adc_raw) != ESP_OK) {
+        ESP_LOGW(TAG, "ADC0 read failed");
+        return 0.0f;
+    }
+
+    float voltage_mv;
+    if (s_adc1_calibrated) {
+        int v_mv = 0;
+        adc_cali_raw_to_voltage(s_adc1_cali_handle, adc_raw, &v_mv);
+        voltage_mv = (float)v_mv;
+    } else {
+        voltage_mv = (float)adc_raw * 3300.0f / 4095.0f;
+    }
+
+    return (voltage_mv / STRAIN_V_EX_MV) * STRAIN_SCALE_FACTOR;
+}
+
+static int16_t get_temperature_value(void)
+{
+    float temp_c;
+    if (tmp116_read_temperature(&s_tmp116, &temp_c) != TMP116_OK) {
+        ESP_LOGW(TAG, "TMP116 read failed");
+        return 0;
+    }
+    /* ZCL Temperature Measurement: int16_t in units of 0.01 °C */
+    return (int16_t)(temp_c * 100.0f);
 }
 
 static void deformation_update_cb(uint8_t param)
@@ -60,14 +256,6 @@ static void deformation_update_cb(uint8_t param)
     esp_zb_scheduler_alarm(deformation_update_cb, 0, STRAIN_REPORT_INTERVAL_S * 1000);
 }
 
-static int16_t get_temperature_value(void)
-{
-    /* TODO: replace with real sensor read */
-    static int16_t simulated = 2200;
-    simulated += 10;
-    return simulated;
-}
-
 static void temp_update_cb(uint8_t param)
 {
     int16_t temp = get_temperature_value();
@@ -80,7 +268,73 @@ static void temp_update_cb(uint8_t param)
     esp_zb_scheduler_alarm(temp_update_cb, 0, TEMP_REPORT_INTERVAL_S * 1000);
 }
 
-/********************* Define functions **************************/
+/* ============================================================================
+ * ANALOG INPUT — Configure Reporting delta → hardware threshold
+ * ============================================================================ */
+
+/* Apply the reportable-change threshold (µε) received via Configure Reporting.
+ * Called each time the coordinator updates the reporting configuration for the
+ * Analog Input cluster, so the hardware can adapt its sensitivity accordingly. */
+static void analog_input_configure_for_delta(float delta_ue)
+{
+    if (delta_ue <= 0.0f) {
+        ESP_LOGI(TAG, "AnalogInput delta=0: every change will trigger a report");
+    } else {
+        ESP_LOGI(TAG, "AnalogInput reporting delta: %.2f uE", delta_ue);
+    }
+    /* TODO: translate delta_ue into a hardware threshold.
+     * Examples:
+     *   - Increase ADC oversampling when delta_ue < X to reduce noise floor
+     *   - Set an INA219 alert if the bridge supply drifts beyond what would
+     *     cause a false positive at this threshold
+     *   - Adjust MCP4724 excitation voltage to maximize dynamic range */
+}
+
+/* Fired by zb_action_handler when a Configure Reporting command is received
+ * for the Analog Input cluster (server side, direction TO_SRV).
+ * Reads the reportable-change field from the live reporting-info table, which
+ * the ZCL stack has already updated before this callback fires. */
+static esp_err_t analog_input_reporting_handler(
+    const esp_zb_zcl_cmd_config_report_resp_message_t *msg)
+{
+    if (!msg) return ESP_FAIL;
+
+    /* Filter: only care about our endpoint and the Analog Input cluster */
+    if (msg->info.dst_endpoint != SHM_ENDPOINT ||
+        msg->info.cluster != ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT) {
+        return ESP_OK;
+    }
+
+    /* The ZCL stack already updated the reporting-info table; read it back */
+    esp_zb_zcl_attr_location_info_t search_ai = {
+        .endpoint_id           = SHM_ENDPOINT,
+        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        .attr_id      = ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
+    };
+    esp_zb_zcl_reporting_info_t *info = esp_zb_zcl_find_reporting_info(search_ai);
+
+    if (!info) {
+        ESP_LOGW(TAG, "Configure Reporting for AnalogInput: no entry in table");
+        return ESP_OK;
+    }
+
+    /* present_value is ZCL type single-precision float (0x39).
+     * The delta is stored in the same width as the attribute; use memcpy to
+     * avoid strict-aliasing violations when reinterpreting the uint32 field. */
+    float delta_ue = 0.0f;
+    memcpy(&delta_ue, &info->u.send_info.delta.u32, sizeof(float));
+
+    ESP_LOGI(TAG, "Configure Reporting (AnalogInput): min=%us max=%us delta=%.2f uE",
+             info->u.send_info.min_interval,
+             info->u.send_info.max_interval,
+             delta_ue);
+
+    analog_input_configure_for_delta(delta_ue);
+    return ESP_OK;
+}
+
+/********************* Zigbee stack functions **************************/
 static esp_err_t deferred_driver_init(void)
 {
     light_driver_init(LIGHT_DEFAULT_OFF);
@@ -131,6 +385,11 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
             esp_zb_scheduler_alarm((esp_zb_callback_t)bdb_start_top_level_commissioning_cb, ESP_ZB_BDB_MODE_NETWORK_STEERING, 1000);
         }
         break;
+    case ESP_ZB_COMMON_SIGNAL_CAN_SLEEP:
+        ESP_LOGI(TAG, ">>> Going to sleep");
+        esp_zb_sleep_now();
+        ESP_LOGI(TAG, "<<< Woke up");
+        break;
     default:
         ESP_LOGI(TAG, "ZDO signal: %s (0x%x), status: %s", esp_zb_zdo_signal_to_string(sig_type), sig_type,
                  esp_err_to_name(err_status));
@@ -179,11 +438,30 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
                  read_attr_resp->info.status);
         break;
     }
+    case ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID: // Configure Reporting received (server) or response (client)
+        ret = analog_input_reporting_handler(
+            (esp_zb_zcl_cmd_config_report_resp_message_t *)message);
+        break;
     default:
         ESP_LOGW(TAG, "Receive Zigbee action(0x%x) callback", callback_id);
         break;
     }
     return ret;
+}
+
+/* ============================================================================
+ * SLEEP / WAKEUP CALLBACKS (esp_pm, requires CONFIG_PM_ENABLE=y)
+ * ============================================================================ */
+static esp_err_t on_sleep(int64_t sleep_time_us, void *arg)
+{
+    ESP_LOGI(TAG, ">>> Going to sleep (max %lld us)", sleep_time_us);
+    return ESP_OK;
+}
+
+static esp_err_t on_wakeup(int64_t sleep_time_us, void *arg)
+{
+    ESP_LOGI(TAG, "<<< Woke up (slept %lld us)", sleep_time_us);
+    return ESP_OK;
 }
 
 static void esp_zb_task(void *pvParameters)
@@ -192,6 +470,16 @@ static void esp_zb_task(void *pvParameters)
     esp_zb_cfg_t zb_nwk_cfg = ESP_ZB_ZED_CONFIG();
     esp_zb_init(&zb_nwk_cfg);
     esp_zb_sleep_enable(true);
+
+    esp_pm_sleep_cbs_register_config_t sleep_cbs = {
+        .enter_cb       = on_sleep,
+        .exit_cb        = on_wakeup,
+        .enter_cb_user_arg = NULL,
+        .exit_cb_user_arg  = NULL,
+        .enter_cb_prior = 0,
+        .exit_cb_prior  = 0,
+    };
+    esp_pm_light_sleep_register_cbs(&sleep_cbs);
 
     esp_zb_cluster_list_t *cl = esp_zb_zcl_cluster_list_create();
 
@@ -278,10 +566,61 @@ void app_main(void)
 
     ESP_LOGI(TAG, "================================");
     ESP_LOGI(TAG, " Structure Health Monitoring");
-    ESP_LOGI(TAG, " -> Strain Gauge Sensor");
+    ESP_LOGI(TAG, " -> Strain Gauge INA333 + TMP116");
     ESP_LOGI(TAG, " Zigbee 3.0 / ESP32-C6");
     ESP_LOGI(TAG, " ESP-IDF v6.0");
     ESP_LOGI(TAG, "================================");
+
+    /* ----- I2C bus (SCL=GPIO5, SDA=GPIO4) ----- */
+    i2c_master_bus_config_t i2c_bus_config = {
+        .clk_source             = I2C_CLK_SRC_DEFAULT,
+        .i2c_port               = 0,
+        .scl_io_num             = I2C_MASTER_SCL_IO,
+        .sda_io_num             = I2C_MASTER_SDA_IO,
+        .glitch_ignore_cnt      = 7,
+        .flags.enable_internal_pullup = false,
+    };
+    ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_config, &s_i2c_bus));
+
+    /* ----- GPIO2 ISR ----- */
+    gpio2_init();
+
+    /* ----- MCP4724 DAC — sets bridge excitation voltage ----- */
+    if (mcp4724_init(&s_mcp4724, s_i2c_bus, 0x60, 3.3f) == MCP4724_OK &&
+        mcp4724_check(&s_mcp4724) == MCP4724_OK) {
+        mcp4724_set_voltage(&s_mcp4724, STRAIN_V_EX_MV / 1000.0f);
+        ESP_LOGI(TAG, "MCP4724 ready, Vex=%.1fV", STRAIN_V_EX_MV / 1000.0f);
+    } else {
+        ESP_LOGW(TAG, "MCP4724 not found at 0x60");
+    }
+
+    /* ----- INA219 PSU monitor ----- */
+    if (ina219_init(&s_ina219, s_i2c_bus, 0x40, 0.1f, 3.2f) == INA219_OK) {
+        s_ina219.bus_voltage_offset_v = 4.391f - 4.432f;
+        ina219_configure(&s_ina219, INA219_RANGE_32V, INA219_GAIN_80mV, INA219_RES_12BIT_1S);
+        ESP_LOGI(TAG, "INA219 ready");
+    } else {
+        ESP_LOGW(TAG, "INA219 not found at 0x40");
+    }
+
+    /* ----- TMP116 temperature sensor ----- */
+    if (tmp116_init(&s_tmp116, s_i2c_bus, 0x48) == TMP116_OK) {
+        tmp116_configure(&s_tmp116, TMP116_RES_14BIT, TMP116_CONVERT_MODE_CONTINUOUS);
+        ESP_LOGI(TAG, "TMP116 ready");
+    } else {
+        ESP_LOGW(TAG, "TMP116 not found at 0x48");
+    }
+
+    /* ----- ADC1 Channel 0 — strain bridge output ----- */
+    adc_oneshot_unit_init_cfg_t adc_init = { .unit_id = ADC_UNIT_1 };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&adc_init, &s_adc1_handle));
+    adc_oneshot_chan_cfg_t adc_chan = {
+        .atten    = STRAIN_ADC_ATTEN,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc1_handle, STRAIN_ADC_CHANNEL, &adc_chan));
+    s_adc1_calibrated = sensors_adc_calibration_init(ADC_UNIT_1, STRAIN_ADC_CHANNEL,
+                                                      STRAIN_ADC_ATTEN, &s_adc1_cali_handle);
 
     xTaskCreate(esp_zb_task, "Zigbee_main", 4096, NULL, 5, NULL);
 }
