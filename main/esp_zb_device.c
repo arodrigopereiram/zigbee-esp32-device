@@ -66,6 +66,7 @@ static const char *TAG = "ESP_TFM_ZB_DEVICE";
 #define STRAIN_V_CC             3.3f   /* Fondo escala */
 #define STRAIN_GF               2.0f      /* Gauge factor (metal foil, typical) */
 // #define STRAIN_SCALE_FACTOR     (4.0f / STRAIN_GF * 1.0e6f)
+#define INA333_G                   80.0f
 
 /* Battery (single-cell LiPo measured via INA219 bus voltage) */
 #define BATTERY_V_MAX_MV        4500.0f   /* 100% — fully charged LiPo */
@@ -98,27 +99,28 @@ static void IRAM_ATTR gpio2_isr_handler(void *arg)
     portYIELD_FROM_ISR(woken);
 }
 static int16_t get_temperature_value(void);
+static float   get_deformation_value(void);
 
 /* Scheduled into the Zigbee task context from gpio2_task via esp_zb_scheduler_alarm.
  * Sends an immediate ZCL temperature report only if Configure Reporting is active. */
-static void gpio2_temp_report_cb(uint8_t param)
+static void gpio2_strain_report_cb(uint8_t param)
 {
     esp_zb_zcl_attr_location_info_t loc = {
         .endpoint_id  = SHM_ENDPOINT,
-        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
         .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-        .attr_id      = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
+        .attr_id      = ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
     };
     esp_zb_zcl_reporting_info_t *info = esp_zb_zcl_find_reporting_info(loc);
     uint16_t dst_addr = (info && info->dst.endpoint != 0) ? info->dst.short_addr : 0x0000;
     uint8_t  dst_ep   = (info && info->dst.endpoint != 0) ? info->dst.endpoint   : 1;
 
-    int16_t temp = get_temperature_value();
+    float strain = get_deformation_value();
     esp_zb_zcl_set_attribute_val(SHM_ENDPOINT,
-        ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
         ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-        ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
-        &temp, false);
+        ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
+        &strain, false);
 
     /* direction=TO_CLI tells ZBOSS to look up the attribute on the server side of
      * the cluster. Without it (direction=0, TO_SRV) ZBOSS searches the client side,
@@ -130,14 +132,14 @@ static void gpio2_temp_report_cb(uint8_t param)
             .src_endpoint          = SHM_ENDPOINT,
         },
         .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
-        .clusterID    = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        .clusterID    = ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
         .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI,
-        .attributeID  = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
+        .attributeID  = ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
     };
     esp_zb_zcl_report_attr_cmd_req(&cmd);
 
-    ESP_LOGI(TAG, "GPIO2 ISR -> temperature report: %d (%.2f degC) -> 0x%04x ep%d",
-             temp, temp / 100.0f, dst_addr, dst_ep);
+    ESP_LOGI(TAG, "GPIO2 ISR -> strain report: %.2f uE -> 0x%04x ep%d",
+             strain, dst_addr, dst_ep);
 }
 
 static void gpio2_task(void *arg)
@@ -150,7 +152,7 @@ static void gpio2_task(void *arg)
                      (unsigned long)s_gpio2_count);
 
             /* Schedule temperature report in Zigbee task context */
-            esp_zb_scheduler_alarm(gpio2_temp_report_cb, 0, 0);
+            esp_zb_scheduler_alarm(gpio2_strain_report_cb, 0, 0);
 
             s_gpio2_intr_type = (s_gpio2_intr_type == GPIO_INTR_POSEDGE)
                                   ? GPIO_INTR_NEGEDGE : GPIO_INTR_POSEDGE;
@@ -225,11 +227,18 @@ static bool sensors_adc_calibration_init(adc_unit_t unit, adc_channel_t channel,
  * ============================================================================ */
 static float get_deformation_value(void)
 {
-    int adc_raw;
-    if (adc_oneshot_read(s_adc1_handle, STRAIN_ADC_CHANNEL, &adc_raw) != ESP_OK) {
-        ESP_LOGW(TAG, "ADC0 read failed");
-        return 0.0f;
+#define STRAIN_SAMPLES 50
+    int32_t acc_raw = 0;
+    for (int i = 0; i < STRAIN_SAMPLES; i++) {
+        int adc_raw;
+        if (adc_oneshot_read(s_adc1_handle, STRAIN_ADC_CHANNEL, &adc_raw) != ESP_OK) {
+            ESP_LOGW(TAG, "ADC0 read failed at sample %d", i);
+            return 0.0f;
+        }
+        acc_raw += adc_raw;
     }
+    int adc_raw = (int)(acc_raw / STRAIN_SAMPLES);
+#undef STRAIN_SAMPLES
 
     float voltage_mv;
     if (s_adc1_calibrated) {
@@ -237,10 +246,23 @@ static float get_deformation_value(void)
         adc_cali_raw_to_voltage(s_adc1_cali_handle, adc_raw, &v_mv);
         voltage_mv = (float)v_mv;
     } else {
-        voltage_mv = (float)adc_raw * 3300.0f / 4095.0f;
+        voltage_mv = (float)adc_raw * (3300.0f / 4095.0f);
     }
 
-    return - (4 * voltage_mv) / (STRAIN_GF*(2*voltage_mv + STRAIN_V_CC));
+    ESP_LOGI(TAG, "ADC raw (avg 15): %d -> %.2f mV", adc_raw, voltage_mv);
+    float voltage_v = voltage_mv / 1000.0f;
+
+    voltage_v = voltage_v - STRAIN_V_CC / 2.0f;
+
+    ESP_LOGI(TAG, "ADC VirtualGND: %.4f V", voltage_v);
+
+    float Vp = voltage_v / INA333_G;
+
+    float num = 4.0f * Vp;
+    float denom = STRAIN_GF * (2.0f * Vp + STRAIN_V_CC);
+    float strain = -(num / denom) * 1.0e6f;
+    ESP_LOGI(TAG, "Strain: %.2f uE", strain);
+    return strain;
 }
 
 static int16_t get_temperature_value(void)
@@ -297,7 +319,7 @@ static void deformation_update_cb(uint8_t param)
         ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
         ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
         &deformation, false);
-    ESP_LOGI(TAG, "Deformation updated: %.2f uE", deformation);
+    ESP_LOGI(TAG, "Strain updated: %.2f uE", deformation);
     esp_zb_scheduler_alarm(deformation_update_cb, 0, STRAIN_REPORT_INTERVAL_S * 1000);
 }
 
