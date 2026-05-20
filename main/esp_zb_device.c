@@ -20,6 +20,7 @@
 #include "nvs_flash.h"
 #include "ha/esp_zigbee_ha_standard.h"
 #include "esp_zigbee_attribute.h"
+#include "zcl/esp_zigbee_zcl_power_config.h"
 #include "zcl_utility.h"
 #include "esp_zb_device.h"
 #include "esp_adc/adc_oneshot.h"
@@ -60,11 +61,16 @@ static const char *TAG = "ESP_TFM_ZB_DEVICE";
 #define STRAIN_ADC_ATTEN        ADC_ATTEN_DB_12
 
 /* Strain conversion (quarter-bridge):
- * µε = (V_out_mV / V_ex_mV) * (4 / GF) * 1e6
- * Adjust STRAIN_GF and STRAIN_V_EX_MV to match the hardware. */
-#define STRAIN_V_EX_MV          1800.0f   /* MCP4724 excitation voltage */
+ * µε = - (4·V_p / (GF · (2·V_p +Vcc)))
+ */
+#define STRAIN_V_CC             3.3f   /* Fondo escala */
 #define STRAIN_GF               2.0f      /* Gauge factor (metal foil, typical) */
-#define STRAIN_SCALE_FACTOR     (4.0f / STRAIN_GF * 1.0e6f)
+// #define STRAIN_SCALE_FACTOR     (4.0f / STRAIN_GF * 1.0e6f)
+
+/* Battery (single-cell LiPo measured via INA219 bus voltage) */
+#define BATTERY_V_MAX_MV        4500.0f   /* 100% — fully charged LiPo */
+#define BATTERY_V_MIN_MV        3500.0f   /* 0%  — cutoff voltage      */
+#define BATTERY_REPORT_INTERVAL_S 300     /* report every 5 minutes    */
 
 /* ============================================================================
  * PERIPHERAL HANDLES
@@ -97,19 +103,15 @@ static int16_t get_temperature_value(void);
  * Sends an immediate ZCL temperature report only if Configure Reporting is active. */
 static void gpio2_temp_report_cb(uint8_t param)
 {
-    ESP_LOGI(TAG, "gpio2_temp_report_cb called with param=%d", param);
-    esp_zb_zcl_attr_location_info_t search_temp = {
-        .endpoint_id           = SHM_ENDPOINT,
+    esp_zb_zcl_attr_location_info_t loc = {
+        .endpoint_id  = SHM_ENDPOINT,
         .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
         .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
         .attr_id      = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
     };
-    esp_zb_zcl_reporting_info_t *info = esp_zb_zcl_find_reporting_info(search_temp);
-
-    if (!info) {
-        ESP_LOGI(TAG, "GPIO2: temperature reporting not configured, skipping");
-        return;//</////////// TODO: uncomment when esp_zb_zcl_find_reporting_info is implemented
-    }
+    esp_zb_zcl_reporting_info_t *info = esp_zb_zcl_find_reporting_info(loc);
+    uint16_t dst_addr = (info && info->dst.endpoint != 0) ? info->dst.short_addr : 0x0000;
+    uint8_t  dst_ep   = (info && info->dst.endpoint != 0) ? info->dst.endpoint   : 1;
 
     int16_t temp = get_temperature_value();
     esp_zb_zcl_set_attribute_val(SHM_ENDPOINT,
@@ -118,16 +120,24 @@ static void gpio2_temp_report_cb(uint8_t param)
         ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
         &temp, false);
 
+    /* direction=TO_CLI tells ZBOSS to look up the attribute on the server side of
+     * the cluster. Without it (direction=0, TO_SRV) ZBOSS searches the client side,
+     * finds nothing, and fires ZB_ASSERT at zcl_general_commands.c:612. */
     esp_zb_zcl_report_attr_cmd_t cmd = {
-        .zcl_basic_cmd  = { .src_endpoint = SHM_ENDPOINT },
-        .address_mode   = ESP_ZB_APS_ADDR_MODE_DST_ADDR_ENDP_NOT_PRESENT,
-        .clusterID      = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
-        // .cluster_role   = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, <------TODO
-        .attributeID    = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
+        .zcl_basic_cmd = {
+            .dst_addr_u.addr_short = dst_addr,
+            .dst_endpoint          = dst_ep,
+            .src_endpoint          = SHM_ENDPOINT,
+        },
+        .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+        .clusterID    = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI,
+        .attributeID  = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
     };
     esp_zb_zcl_report_attr_cmd_req(&cmd);
 
-    ESP_LOGI(TAG, "GPIO2 ISR -> temperature report: %d (%.2f degC)", temp, temp / 100.0f);
+    ESP_LOGI(TAG, "GPIO2 ISR -> temperature report: %d (%.2f degC) -> 0x%04x ep%d",
+             temp, temp / 100.0f, dst_addr, dst_ep);
 }
 
 static void gpio2_task(void *arg)
@@ -230,7 +240,7 @@ static float get_deformation_value(void)
         voltage_mv = (float)adc_raw * 3300.0f / 4095.0f;
     }
 
-    return (voltage_mv / STRAIN_V_EX_MV) * STRAIN_SCALE_FACTOR;
+    return - (4 * voltage_mv) / (STRAIN_GF*(2*voltage_mv + STRAIN_V_CC));
 }
 
 static int16_t get_temperature_value(void)
@@ -242,6 +252,41 @@ static int16_t get_temperature_value(void)
     }
     /* ZCL Temperature Measurement: int16_t in units of 0.01 °C */
     return (int16_t)(temp_c * 100.0f);
+}
+
+static void battery_update_cb(uint8_t param)
+{
+    float voltage_v = 0.0f;
+    if (ina219_read_bus_voltage(&s_ina219, &voltage_v) != INA219_OK) {
+        ESP_LOGW(TAG, "INA219 read failed — battery not updated");
+        esp_zb_scheduler_alarm(battery_update_cb, 0, BATTERY_REPORT_INTERVAL_S * 1000);
+        return;
+    }
+
+    float voltage_mv = voltage_v * 1000.0f;
+    float pct = (voltage_mv - BATTERY_V_MIN_MV) / (BATTERY_V_MAX_MV - BATTERY_V_MIN_MV);
+    if (pct < 0.0f) pct = 0.0f;
+    if (pct > 1.0f) pct = 1.0f;
+
+    /* ZCL BatteryVoltage:             uint8, LSB = 100 mV  (e.g. 37 = 3.7 V) */
+    /* ZCL BatteryPercentageRemaining: uint8, LSB = 0.5 %   (e.g. 200 = 100%) */
+    uint8_t bat_v   = (uint8_t)(voltage_mv / 100.0f);
+    uint8_t bat_pct = (uint8_t)(pct * 200.0f);
+
+    esp_zb_zcl_set_attribute_val(SHM_ENDPOINT,
+        ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+        &bat_v, false);
+
+    esp_zb_zcl_set_attribute_val(SHM_ENDPOINT,
+        ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
+        &bat_pct, false);
+
+    ESP_LOGI(TAG, "Battery: %.2fV  %u%% (%u/200)", voltage_v, bat_pct / 2, bat_pct);
+    esp_zb_scheduler_alarm(battery_update_cb, 0, BATTERY_REPORT_INTERVAL_S * 1000);
 }
 
 static void deformation_update_cb(uint8_t param)
@@ -514,6 +559,17 @@ static void esp_zb_task(void *pvParameters)
         esp_zb_on_off_cluster_create(&light_cfg.on_off_cfg),
         ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
 
+    /* Power Configuration (0x0001) — battery level via INA219 */
+    esp_zb_power_config_cluster_cfg_t pwr_cfg = { 0 };
+    esp_zb_attribute_list_t *pwr = esp_zb_power_config_cluster_create(&pwr_cfg);
+    uint8_t bat_v_init   = (uint8_t)(BATTERY_V_MAX_MV / 100.0f);  /* assume full at boot */
+    uint8_t bat_pct_init = 200;
+    esp_zb_power_config_cluster_add_attr(pwr,
+        ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &bat_v_init);
+    esp_zb_power_config_cluster_add_attr(pwr,
+        ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &bat_pct_init);
+    esp_zb_cluster_list_add_power_config_cluster(cl, pwr, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+
     /* --- Endpoint creation --- */
     esp_zb_ep_list_t *ep_list = esp_zb_ep_list_create();
     esp_zb_endpoint_config_t ep_cfg = {
@@ -535,20 +591,24 @@ static void esp_zb_task(void *pvParameters)
 
     /* Configure ZCL reporting for temperature every TEMP_REPORT_INTERVAL_S seconds */
     esp_zb_zcl_reporting_info_t temp_report = {
-        .direction    = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI,
+        .direction    = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
         .ep           = SHM_ENDPOINT,
         .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
         .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
         .attr_id      = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
-        .u.send_info.min_interval = TEMP_REPORT_INTERVAL_S,
-        .u.send_info.max_interval = TEMP_REPORT_INTERVAL_S,
-        .u.send_info.delta.s16    = 0,
+        .u.send_info.min_interval     = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.max_interval     = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.def_min_interval = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.def_max_interval = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.delta.s16        = 0,
+        .dst.profile_id               = ESP_ZB_AF_HA_PROFILE_ID,
     };
     esp_zb_zcl_update_reporting_info(&temp_report);
 
     /* Read sensors just before the first report fires */
     esp_zb_scheduler_alarm(deformation_update_cb, 0, STRAIN_REPORT_INTERVAL_S * 1000 - STRAIN_READ_ADVANCE_MS);
     esp_zb_scheduler_alarm(temp_update_cb, 0, TEMP_REPORT_INTERVAL_S * 1000 - TEMP_READ_ADVANCE_MS);
+    esp_zb_scheduler_alarm(battery_update_cb, 0, BATTERY_REPORT_INTERVAL_S * 1000);
 
     /* Starts the Zigbee stack */
     ESP_ERROR_CHECK(esp_zb_start(false));
@@ -588,8 +648,10 @@ void app_main(void)
     /* ----- MCP4724 DAC — sets bridge excitation voltage ----- */
     if (mcp4724_init(&s_mcp4724, s_i2c_bus, 0x60, 3.3f) == MCP4724_OK &&
         mcp4724_check(&s_mcp4724) == MCP4724_OK) {
-        mcp4724_set_voltage(&s_mcp4724, STRAIN_V_EX_MV / 1000.0f);
-        ESP_LOGI(TAG, "MCP4724 ready, Vex=%.1fV", STRAIN_V_EX_MV / 1000.0f);
+        // Set to the middle of ADC full scale to allow for bidirectional
+        // strain measurement. Full rectifier.
+        mcp4724_set_voltage(&s_mcp4724, 3.0f*(STRAIN_V_CC / 4.0f));
+        ESP_LOGI(TAG, "MCP4724 ready, Vcc=%.1fV", STRAIN_V_CC / 1000.0f);
     } else {
         ESP_LOGW(TAG, "MCP4724 not found at 0x60");
     }
