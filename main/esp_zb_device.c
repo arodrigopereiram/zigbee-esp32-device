@@ -46,9 +46,10 @@ static const char *TAG = "ESP_TFM_ZB_DEVICE";
 #define MODEL_IDENTIFIER        "\x10""SHM_ESP32C6_v0.01"
 #define SHM_ENDPOINT            26
 
-#define STRAIN_REPORT_INTERVAL_S 60
+#define STRAIN_REPORT_INTERVAL_S 300
 #define STRAIN_READ_ADVANCE_MS   500
-#define TEMP_REPORT_INTERVAL_S   60
+
+#define TEMP_REPORT_INTERVAL_S   300
 #define TEMP_READ_ADVANCE_MS     500
 
 /* I2C */
@@ -71,7 +72,7 @@ static const char *TAG = "ESP_TFM_ZB_DEVICE";
 /* Battery (single-cell LiPo measured via INA219 bus voltage) */
 #define BATTERY_V_MAX_MV        4500.0f   /* 100% — fully charged LiPo */
 #define BATTERY_V_MIN_MV        3500.0f   /* 0%  — cutoff voltage      */
-#define BATTERY_REPORT_INTERVAL_S 300     /* report every 5 minutes    */
+#define BATTERY_REPORT_INTERVAL_S 300    /* report every 5 minutes    */
 
 /* ============================================================================
  * PERIPHERAL HANDLES
@@ -112,6 +113,11 @@ static void gpio2_strain_report_cb(uint8_t param)
         .attr_id      = ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
     };
     esp_zb_zcl_reporting_info_t *info = esp_zb_zcl_find_reporting_info(loc);
+    if (info) {
+        ESP_LOGI(TAG, "Strain reporting info: dst=0x%04x ep=%d", info->dst.short_addr, info->dst.endpoint);
+    } else {
+        ESP_LOGW(TAG, "Strain reporting info not found — using default dst 0x0000:1");
+    }
     uint16_t dst_addr = (info && info->dst.endpoint != 0) ? info->dst.short_addr : 0x0000;
     uint8_t  dst_ep   = (info && info->dst.endpoint != 0) ? info->dst.endpoint   : 1;
 
@@ -340,8 +346,8 @@ static void temp_update_cb(uint8_t param)
  * ============================================================================ */
 
 /* Apply the reportable-change threshold (µε) received via Configure Reporting.
- * Called each time the coordinator updates the reporting configuration for the
- * Analog Input cluster, so the hardware can adapt its sensitivity accordingly. */
+ * Called from log_all_reporting_configs_cb after the coordinator has had time
+ * to send Configure Reporting and the stack has updated its reporting table. */
 static void analog_input_configure_for_delta(float delta_ue)
 {
     if (delta_ue <= 0.0f) {
@@ -349,56 +355,109 @@ static void analog_input_configure_for_delta(float delta_ue)
     } else {
         ESP_LOGI(TAG, "AnalogInput reporting delta: %.2f uE", delta_ue);
     }
-    /* TODO: translate delta_ue into a hardware threshold.
-     * Examples:
-     *   - Increase ADC oversampling when delta_ue < X to reduce noise floor
-     *   - Set an INA219 alert if the bridge supply drifts beyond what would
-     *     cause a false positive at this threshold
-     *   - Adjust MCP4724 excitation voltage to maximize dynamic range */
+    /* TODO: translate delta_ue into a hardware threshold. */
 }
 
-/* Fired by zb_action_handler when a Configure Reporting command is received
- * for the Analog Input cluster (server side, direction TO_SRV).
- * Reads the reportable-change field from the live reporting-info table, which
- * the ZCL stack has already updated before this callback fires. */
-static esp_err_t analog_input_reporting_handler(
-    const esp_zb_zcl_cmd_config_report_resp_message_t *msg)
+static void log_reporting_config(uint16_t cluster_id, uint16_t attr_id, const char *label)
 {
-    if (!msg) return ESP_FAIL;
-
-    /* Filter: only care about our endpoint and the Analog Input cluster */
-    if (msg->info.dst_endpoint != SHM_ENDPOINT ||
-        msg->info.cluster != ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT) {
-        return ESP_OK;
+    esp_zb_zcl_attr_location_info_t loc = {
+        .endpoint_id  = SHM_ENDPOINT,
+        .cluster_id   = cluster_id,
+        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        .attr_id      = attr_id,
+    };
+    esp_zb_zcl_reporting_info_t *info = esp_zb_zcl_find_reporting_info(loc);
+    if (info) {
+        ESP_LOGI(TAG, "Configure Reporting (%s): min=%us max=%us",
+                 label, info->u.send_info.min_interval, info->u.send_info.max_interval);
+    } else {
+        ESP_LOGW(TAG, "Configure Reporting (%s): NULL", label);
     }
+}
 
-    /* The ZCL stack already updated the reporting-info table; read it back */
-    esp_zb_zcl_attr_location_info_t search_ai = {
-        .endpoint_id           = SHM_ENDPOINT,
+/* Polls the ZBOSS reporting table every 10 s to detect when the coordinator
+ * sends Configure Reporting. There is no server-side callback for this in the
+ * Espressif SDK, so polling is the only option. */
+static void log_all_reporting_configs_cb(uint8_t param)
+{
+    ESP_LOGI(TAG, "--- Reporting table poll ---");
+    log_reporting_config(ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+                         ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID, "Temperature");
+    log_reporting_config(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+                         ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, "BatteryVoltage");
+    log_reporting_config(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+                         ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, "BatteryPct");
+    log_reporting_config(ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+                         ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID, "Strain");
+
+    esp_zb_scheduler_alarm(log_all_reporting_configs_cb, 0, 10 * 1000);
+}
+
+static void register_reporting_info(void)
+{
+    esp_zb_zcl_reporting_info_t strain_report = {
+        .direction    = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
+        .ep           = SHM_ENDPOINT,
         .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
         .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
         .attr_id      = ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
+        .u.send_info.min_interval     = STRAIN_REPORT_INTERVAL_S,
+        .u.send_info.max_interval     = STRAIN_REPORT_INTERVAL_S,
+        .u.send_info.def_min_interval = STRAIN_REPORT_INTERVAL_S,
+        .u.send_info.def_max_interval = STRAIN_REPORT_INTERVAL_S,
+        .u.send_info.delta.u32        = 0,
+        .dst.profile_id               = ESP_ZB_AF_HA_PROFILE_ID,
     };
-    esp_zb_zcl_reporting_info_t *info = esp_zb_zcl_find_reporting_info(search_ai);
+    ESP_LOGI(TAG, "update_reporting_info(Strain):      %s",
+             esp_err_to_name(esp_zb_zcl_update_reporting_info(&strain_report)));
 
-    if (!info) {
-        ESP_LOGW(TAG, "Configure Reporting for AnalogInput: no entry in table");
-        return ESP_OK;
-    }
+    esp_zb_zcl_reporting_info_t temp_report = {
+        .direction    = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
+        .ep           = SHM_ENDPOINT,
+        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
+        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        .attr_id      = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
+        .u.send_info.min_interval     = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.max_interval     = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.def_min_interval = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.def_max_interval = TEMP_REPORT_INTERVAL_S,
+        .u.send_info.delta.s16        = 0,
+        .dst.profile_id               = ESP_ZB_AF_HA_PROFILE_ID,
+    };
+    ESP_LOGI(TAG, "update_reporting_info(Temperature): %s",
+             esp_err_to_name(esp_zb_zcl_update_reporting_info(&temp_report)));
 
-    /* present_value is ZCL type single-precision float (0x39).
-     * The delta is stored in the same width as the attribute; use memcpy to
-     * avoid strict-aliasing violations when reinterpreting the uint32 field. */
-    float delta_ue = 0.0f;
-    memcpy(&delta_ue, &info->u.send_info.delta.u32, sizeof(float));
+    esp_zb_zcl_reporting_info_t bat_v_report = {
+        .direction    = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
+        .ep           = SHM_ENDPOINT,
+        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        .attr_id      = ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+        .u.send_info.min_interval     = BATTERY_REPORT_INTERVAL_S,
+        .u.send_info.max_interval     = BATTERY_REPORT_INTERVAL_S,
+        .u.send_info.def_min_interval = BATTERY_REPORT_INTERVAL_S,
+        .u.send_info.def_max_interval = BATTERY_REPORT_INTERVAL_S,
+        .u.send_info.delta.u8         = 0,
+        .dst.profile_id               = ESP_ZB_AF_HA_PROFILE_ID,
+    };
+    ESP_LOGI(TAG, "update_reporting_info(BatteryV):    %s",
+             esp_err_to_name(esp_zb_zcl_update_reporting_info(&bat_v_report)));
 
-    ESP_LOGI(TAG, "Configure Reporting (AnalogInput): min=%us max=%us delta=%.2f uE",
-             info->u.send_info.min_interval,
-             info->u.send_info.max_interval,
-             delta_ue);
-
-    analog_input_configure_for_delta(delta_ue);
-    return ESP_OK;
+    esp_zb_zcl_reporting_info_t bat_pct_report = {
+        .direction    = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
+        .ep           = SHM_ENDPOINT,
+        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        .attr_id      = ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
+        .u.send_info.min_interval     = BATTERY_REPORT_INTERVAL_S,
+        .u.send_info.max_interval     = BATTERY_REPORT_INTERVAL_S,
+        .u.send_info.def_min_interval = BATTERY_REPORT_INTERVAL_S,
+        .u.send_info.def_max_interval = BATTERY_REPORT_INTERVAL_S,
+        .u.send_info.delta.u8         = 0,
+        .dst.profile_id               = ESP_ZB_AF_HA_PROFILE_ID,
+    };
+    ESP_LOGI(TAG, "update_reporting_info(BatteryPct):  %s",
+             esp_err_to_name(esp_zb_zcl_update_reporting_info(&bat_pct_report)));
 }
 
 /********************* Zigbee stack functions **************************/
@@ -426,6 +485,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
     case ESP_ZB_BDB_SIGNAL_DEVICE_FIRST_START:
     case ESP_ZB_BDB_SIGNAL_DEVICE_REBOOT:
         if (err_status == ESP_OK) {
+            register_reporting_info();
             ESP_LOGI(TAG, "Deferred driver initialization %s", deferred_driver_init() ? "failed" : "successful");
             ESP_LOGI(TAG, "Device started up in %s factory-reset mode", esp_zb_bdb_is_factory_new() ? "" : "non");
             if (esp_zb_bdb_is_factory_new()) {
@@ -505,9 +565,7 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
                  read_attr_resp->info.status);
         break;
     }
-    case ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID: // Configure Reporting received (server) or response (client)
-        ret = analog_input_reporting_handler(
-            (esp_zb_zcl_cmd_config_report_resp_message_t *)message);
+    case ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID: // Response to a Configure Reporting we sent (client role only)
         break;
     default:
         ESP_LOGW(TAG, "Receive Zigbee action(0x%x) callback", callback_id);
@@ -611,26 +669,13 @@ static void esp_zb_task(void *pvParameters)
     /* Sets the primary network channel */
     esp_zb_set_primary_network_channel_set(ESP_ZB_PRIMARY_CHANNEL_MASK);
 
-    /* Configure ZCL reporting for temperature every TEMP_REPORT_INTERVAL_S seconds */
-    esp_zb_zcl_reporting_info_t temp_report = {
-        .direction    = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
-        .ep           = SHM_ENDPOINT,
-        .cluster_id   = ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
-        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-        .attr_id      = ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
-        .u.send_info.min_interval     = TEMP_REPORT_INTERVAL_S,
-        .u.send_info.max_interval     = TEMP_REPORT_INTERVAL_S,
-        .u.send_info.def_min_interval = TEMP_REPORT_INTERVAL_S,
-        .u.send_info.def_max_interval = TEMP_REPORT_INTERVAL_S,
-        .u.send_info.delta.s16        = 0,
-        .dst.profile_id               = ESP_ZB_AF_HA_PROFILE_ID,
-    };
-    esp_zb_zcl_update_reporting_info(&temp_report);
-
     /* Read sensors just before the first report fires */
     esp_zb_scheduler_alarm(deformation_update_cb, 0, STRAIN_REPORT_INTERVAL_S * 1000 - STRAIN_READ_ADVANCE_MS);
     esp_zb_scheduler_alarm(temp_update_cb, 0, TEMP_REPORT_INTERVAL_S * 1000 - TEMP_READ_ADVANCE_MS);
     esp_zb_scheduler_alarm(battery_update_cb, 0, BATTERY_REPORT_INTERVAL_S * 1000);
+
+    esp_zb_scheduler_alarm(log_all_reporting_configs_cb, 0, 10 * 1000);
+
 
     /* Starts the Zigbee stack */
     ESP_ERROR_CHECK(esp_zb_start(false));
