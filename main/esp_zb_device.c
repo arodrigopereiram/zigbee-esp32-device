@@ -726,8 +726,12 @@ void app_main(void)
     /* ----- INA219 PSU monitor ----- */
     if (ina219_init(&s_ina219, s_i2c_bus, 0x40, 0.1f, 3.2f) == INA219_OK) {
         s_ina219.bus_voltage_offset_v = 4.391f - 4.432f;
-        ina219_configure(&s_ina219, INA219_RANGE_32V, INA219_GAIN_80mV, INA219_RES_12BIT_1S);
-        ESP_LOGI(TAG, "INA219 ready");
+        vTaskDelay(pdMS_TO_TICKS(10));  /* allow device to settle after calibration write */
+        if (ina219_configure(&s_ina219, INA219_RANGE_32V, INA219_GAIN_80mV, INA219_RES_12BIT_1S) == INA219_OK) {
+            ESP_LOGI(TAG, "INA219 ready");
+        } else {
+            ESP_LOGW(TAG, "INA219 configure failed — bus voltage reads may be unavailable");
+        }
     } else {
         ESP_LOGW(TAG, "INA219 not found at 0x40");
     }
