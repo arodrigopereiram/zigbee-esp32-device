@@ -567,6 +567,14 @@ static esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id,
     }
     case ESP_ZB_CORE_CMD_REPORT_CONFIG_RESP_CB_ID: // Response to a Configure Reporting we sent (client role only)
         break;
+    case ESP_ZB_CORE_CMD_DEFAULT_RESP_CB_ID: {
+        esp_zb_zcl_cmd_default_resp_message_t *dr =
+            (esp_zb_zcl_cmd_default_resp_message_t *)message;
+        ESP_LOGI(TAG, "Default resp: cluster=0x%04x resp_to_cmd=0x%02x status=%d src=0x%04x",
+                 dr->info.cluster, dr->resp_to_cmd, dr->status_code,
+                 dr->info.src_address.u.short_addr);
+        break;
+    }
     default:
         ESP_LOGW(TAG, "Receive Zigbee action(0x%x) callback", callback_id);
         break;
